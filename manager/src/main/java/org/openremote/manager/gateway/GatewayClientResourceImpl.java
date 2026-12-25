@@ -99,6 +99,11 @@ public class GatewayClientResourceImpl extends ManagerWebResource implements Gat
           .getAttributeFilters()
           .forEach(
               filter -> {
+                if (filter.getAggregation() != null && filter.getAggregationInterval().isEmpty()) {
+                  throw new WebApplicationException(
+                      "Aggregation requires a duration that divides evenly into a day and cannot be combined with delta or valueChange",
+                      BAD_REQUEST);
+                }
                 if (filter.getMatcher() != null) {
                   filter.getMatcher().realm(new RealmPredicate(realm));
                 }

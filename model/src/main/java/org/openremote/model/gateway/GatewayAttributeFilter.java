@@ -19,6 +19,7 @@
 package org.openremote.model.gateway;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import java.time.Duration;
 import java.util.Optional;
 import org.openremote.model.attribute.Attribute;
 import org.openremote.model.query.AssetQuery;
@@ -39,6 +40,15 @@ import org.openremote.model.util.TimeUtil;
  * write within five seconds is always sent.
  */
 public class GatewayAttributeFilter {
+  private static final long DAY_MILLIS = Duration.ofDays(1).toMillis();
+
+  /** How the values received during {@link #duration} are reduced to a single value */
+  public enum Aggregation {
+    AVG,
+    MIN,
+    MAX
+  }
+
   /**
    * The {@link AssetQuery} used to determine if an {@link
    * org.openremote.model.attribute.AttributeEvent} matches this filter
@@ -47,6 +57,15 @@ public class GatewayAttributeFilter {
 
   /** ISO8601 duration expression (e.g. PT1H) */
   protected String duration;
+
+  /**
+   * Send one aggregated value per {@link #duration} instead of the first value. Buckets are aligned
+   * to the clock and the value is timestamped at the start of its bucket, so {@link #duration} must
+   * divide evenly into a day. Attributes that aren't numeric send the last value of the bucket.
+   * Cannot be combined with {@link #delta} or {@link #valueChange}, as the individual values they
+   * send are newer than the start of the bucket.
+   */
+  protected Aggregation aggregation;
 
   /**
    * A delta change required only applicable when {@link Attribute#getTypeClass()} is assignable
@@ -97,6 +116,24 @@ public class GatewayAttributeFilter {
     return this;
   }
 
+  public Aggregation getAggregation() {
+    return aggregation;
+  }
+
+  public GatewayAttributeFilter setAggregation(Aggregation aggregation) {
+    this.aggregation = aggregation;
+    return this;
+  }
+
+  /** The bucket size in milliseconds, or empty when aggregation is not configured or not valid */
+  @JsonIgnore
+  public Optional<Long> getAggregationInterval() {
+    if (aggregation == null || delta != null || Boolean.TRUE.equals(valueChange)) {
+      return Optional.empty();
+    }
+    return getDurationParsed().filter(millis -> millis > 0 && DAY_MILLIS % millis == 0);
+  }
+
   public Double getDelta() {
     return delta;
   }
@@ -140,6 +177,8 @@ public class GatewayAttributeFilter {
         + ", duration='"
         + duration
         + '\''
+        + ", aggregation="
+        + aggregation
         + ", delta="
         + delta
         + ", valueChange="

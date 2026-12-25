@@ -34,6 +34,7 @@ import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -108,6 +109,7 @@ public class GatewayClientConnector implements AutoCloseable {
   protected GatewayTunnelFactory tunnelFactory;
   protected final List<GatewayTunnelSession> activeTunnelSessions;
   protected Map<AttributeRef, Long> attributeTimestamps;
+  private GatewayAttributeAggregator aggregator;
   protected Consumer<AssetEvent> realmAssetEventConsumer;
   protected Consumer<AttributeEvent> realmAttributeEventConsumer;
   protected String gatewayAPIVersion;
@@ -149,6 +151,7 @@ public class GatewayClientConnector implements AutoCloseable {
       // event filter that createClient() registers read it on their own threads
       if (connection.getAttributeFilters() != null && !connection.getAttributeFilters().isEmpty()) {
         attributeTimestamps = new ConcurrentHashMap<>();
+        aggregator = createAggregator();
       }
       client = createClient();
     }
@@ -186,6 +189,27 @@ public class GatewayClientConnector implements AutoCloseable {
       clientEventService.removeSubscription(realmAssetEventConsumer);
     }
     pendingWrites.invalidateAll();
+    if (aggregator != null) {
+      aggregator.close();
+    }
+  }
+
+  private GatewayAttributeAggregator createAggregator() {
+    boolean required = false;
+    for (GatewayAttributeFilter filter : connection.getAttributeFilters()) {
+      if (filter.getAggregationInterval().isPresent()) {
+        required = true;
+      } else if (filter.getAggregation() != null) {
+        LOG.warning("Ignoring invalid aggregation of gateway attribute filter: " + filter);
+      }
+    }
+    return required
+        ? new GatewayAttributeAggregator(getScheduledExecutor(), this::sendAttributeEvent)
+        : null;
+  }
+
+  protected ScheduledExecutorService getScheduledExecutor() {
+    return Container.SCHEDULED_EXECUTOR;
   }
 
   protected WebsocketIOClient<String> createClient() {
@@ -873,6 +897,11 @@ public class GatewayClientConnector implements AutoCloseable {
                     if (filter.isAllow()) {
                       return true;
                     }
+                    boolean skip = Boolean.TRUE.equals(filter.getSkipAlways());
+                    Optional<Long> aggregationInterval =
+                        skip ? Optional.empty() : filter.getAggregationInterval();
+                    aggregationInterval.ifPresent(
+                        interval -> aggregator.add(ev, filter.getAggregation(), interval));
                     if (matchesPendingWrite(ev)) {
                       // The result of a central manager write is not telemetry, so no filter
                       // setting holds it back. It does start the duration interval when no
@@ -896,7 +925,7 @@ public class GatewayClientConnector implements AutoCloseable {
                                   + ev.getRef());
                       return true;
                     }
-                    if (filter.getSkipAlways() != null && filter.getSkipAlways()) {
+                    if (skip || aggregationInterval.isPresent()) {
                       return false;
                     }
                     if (filter.getValueChange() != null && filter.getValueChange()) {

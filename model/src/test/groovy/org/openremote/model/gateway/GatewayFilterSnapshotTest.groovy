@@ -34,4 +34,33 @@ class GatewayFilterSnapshotTest extends Specification {
     then: "the cached duration is neither returned nor stored"
     ValueUtil.JSON.writeValueAsString(filter) == snapshot
   }
+
+  def "aggregation is stored in JSON but its derived interval is not"() {
+    given:
+    def filter = new GatewayAttributeFilter().setDuration("PT15M").setAggregation(GatewayAttributeFilter.Aggregation.AVG)
+
+    when:
+    def json = ValueUtil.JSON.writeValueAsString(filter)
+
+    then:
+    ValueUtil.JSON.readValue(json, Map) == [duration: "PT15M", aggregation: "AVG"]
+    ValueUtil.JSON.readValue(json, GatewayAttributeFilter).aggregationInterval.get() == 900000
+  }
+
+  def "aggregation is only valid with a duration that divides evenly into a day and no other option"() {
+    expect:
+    filter.setAggregation(GatewayAttributeFilter.Aggregation.MAX).aggregationInterval.isPresent() == valid
+
+    where:
+    filter                                                          | valid
+    new GatewayAttributeFilter().setDuration("PT1M")                | true
+    new GatewayAttributeFilter().setDuration("P1D")                 | true
+    new GatewayAttributeFilter()                                    | false
+    new GatewayAttributeFilter().setDuration("PT1M42S")             | false
+    new GatewayAttributeFilter().setDuration("P2D")                 | false
+    new GatewayAttributeFilter().setDuration("PT0S")                | false
+    new GatewayAttributeFilter().setDuration("-PT1M")               | false
+    new GatewayAttributeFilter().setDuration("PT1M").setDelta(1d)   | false
+    new GatewayAttributeFilter().setDuration("PT1M").setValueChange(true) | false
+  }
 }

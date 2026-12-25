@@ -40,6 +40,7 @@ import org.openremote.container.timer.TimerService
 import org.openremote.manager.agent.AgentService
 import org.openremote.manager.asset.AssetProcessingService
 import org.openremote.manager.asset.AssetStorageService
+import org.openremote.manager.datapoint.AssetDatapointService
 import org.openremote.manager.event.ClientEventService
 import org.openremote.manager.gateway.*
 import org.openremote.manager.security.ManagerIdentityService
@@ -54,6 +55,7 @@ import org.openremote.model.asset.agent.DefaultAgentLink
 import org.openremote.model.asset.impl.*
 import org.openremote.model.attribute.Attribute
 import org.openremote.model.attribute.AttributeEvent
+import org.openremote.model.attribute.AttributeRef
 import org.openremote.model.attribute.MetaItem
 import org.openremote.model.attribute.MetaMap
 import org.openremote.model.auth.OAuthClientCredentialsGrant
@@ -1633,6 +1635,71 @@ class GatewayTest extends Specification implements ManagerContainerTrait {
     }
     modbusServer?.stop()
     silentDevice?.close()
+  }
+
+  def "Forward aggregated gateway attribute values"() {
+    given: "a device on the edge gateway that stores datapoints"
+    def conditions = new PollingConditions(timeout: 20, delay: 0.1)
+    def assetStorage = container.getService(AssetStorageService.class)
+    def assetProcessing = container.getService(AssetProcessingService.class)
+    def datapoints = container.getService(AssetDatapointService.class)
+    def gatewayClients = container.getService(GatewayClientService.class)
+    def timer = container.getService(TimerService.class)
+    def setup = container.getService(SetupService.class).getTaskOfType(ManagerTestSetup.class)
+    def device = assetStorage.merge(new ThingAsset("Aggregated Device")
+            .setRealm(setup.realmCityName)
+            .addOrReplaceAttributes(
+                    new Attribute<>("level", NUMBER).addOrReplaceMeta(new MetaItem<>(STORE_DATA_POINTS, true))))
+
+    and: "a connection to the central gateway that averages values per five seconds"
+    def gateway = assetStorage.merge(new GatewayAsset("Aggregation gateway").setRealm(setup.realmBuildingName))
+    conditions.eventually {
+      gateway = assetStorage.find(gateway.id, true) as GatewayAsset
+      assert gateway.clientId.isPresent()
+      assert gateway.clientSecret.isPresent()
+    }
+    gatewayClients.setConnection(new GatewayConnection(
+                    setup.realmCityName, "127.0.0.1", serverPort, setup.realmBuildingName,
+                    gateway.clientId.get(), gateway.clientSecret.get(), false,
+                    [new GatewayAttributeFilter().setDuration("PT5S").setAggregation(GatewayAttributeFilter.Aggregation.AVG)], null, false))
+    def mirroredId = mapAssetId(gateway.id, device.id, false)
+    conditions.eventually {
+      assert (assetStorage.find(gateway.id) as GatewayAsset).gatewayStatus.orElse(null) == ConnectionStatus.CONNECTED
+      assert assetStorage.find(mirroredId) != null
+    }
+
+    when: "a new bucket starts"
+    long bucketStart = timer.currentTimeMillis.intdiv(5000) * 5000 + 5000
+    Thread.sleep(bucketStart + 10 - timer.currentTimeMillis)
+
+    and: "several values are received within it"
+    [1d, 2d, 6d].eachWithIndex { value, i ->
+      assetProcessing.sendAttributeEvent(new AttributeEvent(device.id, "level", value, bucketStart + i + 1), AgentService.simpleName)
+      // Events are processed concurrently, so wait to keep them in order
+      conditions.eventually {
+        assert datapoints.getDatapoints(new AttributeRef(device.id, "level")).size() == i + 1
+      }
+    }
+
+    then: "the central manager only stores the average at the start of the bucket"
+    conditions.eventually {
+      def level = assetStorage.find(mirroredId).getAttribute("level").get()
+      assert level.value.orElse(null) == 3d
+      assert level.timestamp.get() == bucketStart
+      def stored = datapoints.getDatapoints(new AttributeRef(mirroredId, "level"))
+      assert stored.collect { [it.timestamp, it.value] } == [[bucketStart, 3d]]
+    }
+
+    cleanup: "remove the test connection and assets"
+    if (gatewayClients != null) {
+      gatewayClients.deleteConnections([setup.realmCityName])
+    }
+    if (device != null) {
+      assetStorage.delete([device.id])
+    }
+    if (gateway != null) {
+      assetStorage.delete([gateway.id])
+    }
   }
 
   def "Verify GatewayAssetSyncRules"() {
